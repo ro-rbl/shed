@@ -1,0 +1,35 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "shed"
+version = "0.1.0"
+description = "Local resource scheduler, lease broker, and terminal dashboard for AI agent sessions (Antigravity & Claude Code)."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12"
+dependencies = [
+    "click>=8.1.7",
+    "mcp>=2.0.0",
+    "psutil>=6.0.0",
+    "rich>=13.9.0",
+    "textual>=1.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[project.scripts]
+shed = "shed.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/shed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
