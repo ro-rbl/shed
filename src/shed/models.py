@@ -102,6 +102,10 @@ class Job:
     not_before: datetime | None = None
     deferrable: bool = False
     deferred_count: int = 0
+    migratable: bool = False
+    migration_count: int = 0
+    relocate_requested_target: str | None = None
+    relocate_reason: str = ""
     bypassed_minutes: float = 0.0
     status: JobStatus = JobStatus.QUEUED
 
@@ -140,6 +144,10 @@ class Job:
             "not_before": dt_to_iso(self.not_before),
             "deferrable": self.deferrable,
             "deferred_count": self.deferred_count,
+            "migratable": self.migratable,
+            "migration_count": self.migration_count,
+            "relocate_requested_target": self.relocate_requested_target,
+            "relocate_reason": self.relocate_reason,
             "bypassed_minutes": self.bypassed_minutes,
             "status": str(self.status),
             "command": self.command,
@@ -176,6 +184,10 @@ class Job:
             not_before=iso_to_dt(d.get("not_before")),
             deferrable=bool(d.get("deferrable", False)),
             deferred_count=int(d.get("deferred_count", 0)),
+            migratable=bool(d.get("migratable", False)),
+            migration_count=int(d.get("migration_count", 0)),
+            relocate_requested_target=d.get("relocate_requested_target"),
+            relocate_reason=d.get("relocate_reason", ""),
             bypassed_minutes=float(d.get("bypassed_minutes", 0.0)),
             status=JobStatus(d.get("status", "queued")),
             command=d.get("command"),

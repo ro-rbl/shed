@@ -367,6 +367,7 @@ class ShedClient:
         deadline: str | None = None,
         not_before: str | None = None,
         deferrable: bool | None = None,
+        migratable: bool = False,
         notes: str = "",
     ) -> dict[str, Any]:
         return self.request(
@@ -385,9 +386,31 @@ class ShedClient:
                 "deadline": deadline,
                 "not_before": not_before,
                 "deferrable": deferrable,
+                "migratable": migratable,
                 "notes": notes,
             }
         )
+
+    def move(
+        self,
+        job_id: str | None = None,
+        *,
+        target: str,
+        force: bool = False,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        return self.request(
+            {
+                "op": "move",
+                "job_id": job_id,
+                "target": target,
+                "force": force,
+                "reason": reason,
+            }
+        )
+
+    def heartbeat(self, job_id: str, pid: int | None = None) -> dict[str, Any]:
+        return self.request({"op": "heartbeat", "job_id": job_id, "pid": pid})
 
     def cancel(self, job_id: str, reason: str = "cancelled by user") -> dict[str, Any]:
         return self.request({"op": "cancel", "job_id": job_id, "reason": reason})

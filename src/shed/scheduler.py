@@ -49,6 +49,7 @@ class SchedulePlan:
     assigned_targets: dict[str, str] = field(default_factory=dict)
     to_wake: list[Job] = field(default_factory=list)
     to_defer: list[tuple[Job, datetime, datetime]] = field(default_factory=list)
+    to_migrate: list[tuple[Job, str, str]] = field(default_factory=list)
     bypass_increments: dict[str, float] = field(default_factory=dict)
     os_memory_blocked: bool = False
 
@@ -503,6 +504,7 @@ def plan_schedule(
     sim_bypassed_dispatch = {j.id: j.bypassed_minutes for j in ordered_eligible}
     started_ids: set[str] = set()
     backfilled_ids: set[str] = set()
+    yielded_tags: dict[str, str] = {}
     cap_min = max(0.0, config.max_short_cutin_minutes)
 
     def _pick_immediate_device(job: Job) -> str | None:
@@ -514,18 +516,53 @@ def plan_schedule(
             return "local" if fits_local else None
         if job.target == ComputeTarget.COLAB:
             return "colab" if fits_colab else None
-        # ComputeTarget.AUTO: prioritize Colab GPU first for GPU jobs; spill over to local if Colab busy
-        if _prefers_colab(job, config):
-            if fits_colab:
-                return "colab"
-            if fits_local:
-                return "local"
-            return None
-        if fits_local:
-            return "local"
-        if fits_colab:
+
+        # ComputeTarget.AUTO: if only one device fits now, take it.
+        if fits_colab and not fits_local:
             return "colab"
-        return None
+        if fits_local and not fits_colab:
+            return "local"
+        if not fits_local and not fits_colab:
+            return None
+
+        # Both devices fit right now: smart device matching!
+        # Yield the preferred device if a waiting pinned job strictly needs it
+        # and switching to the alternate device does not block an equally-or-more-urgent pinned job.
+        later_jobs = [j for j in remaining_unstarted if j.id != job.id]
+        free_colab_slots = max(0, config.colab_slots - cur_colab_count)
+        colab_needers = [j for j in later_jobs if j.target == ComputeTarget.COLAB]
+        colab_contested = len(colab_needers) >= free_colab_slots and len(colab_needers) > 0
+
+        local_needers = [
+            j
+            for j in later_jobs
+            if j.target == ComputeTarget.LOCAL
+            and _fits_local(j, cur_local_mem, cur_local_gpu, cur_local_count, config)
+            and not _fits_local(
+                j,
+                max(0.0, cur_local_mem - job.memory_gb),
+                max(0, cur_local_gpu - (1 if job.gpu else 0)),
+                cur_local_count + 1,
+                config,
+            )
+        ]
+
+        if _prefers_colab(job, config):
+            if colab_contested:
+                max_colab_prio = max(c.priority.rank for c in colab_needers)
+                max_local_prio = max((l.priority.rank for l in local_needers), default=0)
+                if not local_needers or max_colab_prio > max_local_prio:
+                    yielded_tags[job.id] = "auto→local (yielded colab)"
+                    return "local"
+            return "colab"
+
+        if local_needers:
+            max_local_prio = max(l.priority.rank for l in local_needers)
+            max_colab_prio = max((c.priority.rank for c in colab_needers), default=0)
+            if not colab_contested or max_local_prio > max_colab_prio:
+                yielded_tags[job.id] = "auto→colab (yielded local)"
+                return "colab"
+        return "local"
 
     if not paused:
         for job in ordered_eligible:
@@ -621,6 +658,90 @@ def plan_schedule(
             else:
                 blocked_jobs.append(job)
 
+        # Phase 1b: Identify safe automatic migrations for blocked pinned jobs
+        # Only considers running managed JOBs with target=AUTO, migratable=True, migration_count < 2
+        # when the opposite device currently has capacity and blocker priority >= running priority.
+        migrating_ids: set[str] = set()
+        sim_loc_mem = cur_local_mem
+        sim_loc_gpu = cur_local_gpu
+        sim_loc_cnt = cur_local_count
+        sim_col_cnt = cur_colab_count
+
+        def _elapsed_minutes(j: Job) -> float:
+            if j.started_at is None:
+                return 0.0
+            return max(0.0, (now - j.started_at).total_seconds() / 60.0)
+
+        for blocker in blocked_jobs:
+            if blocker.target == ComputeTarget.COLAB and _colab_available(config):
+                candidates = [
+                    r
+                    for r in colab_running
+                    if r.id not in migrating_ids
+                    and r.mode == JobMode.JOB
+                    and r.target == ComputeTarget.AUTO
+                    and r.migratable
+                    and r.migration_count < 2
+                    and blocker.priority.rank >= r.priority.rank
+                    and os_ok
+                    and _fits_local(r, sim_loc_mem, sim_loc_gpu, sim_loc_cnt, config)
+                ]
+                if candidates:
+                    candidates.sort(key=lambda r: (r.priority.rank, _elapsed_minutes(r)))
+                    victim = candidates[0]
+                    plan.to_migrate.append(
+                        (
+                            victim,
+                            "local",
+                            f"auto-moved to free colab for {blocker.id} ({blocker.name})",
+                        )
+                    )
+                    migrating_ids.add(victim.id)
+                    sim_loc_mem = max(0.0, sim_loc_mem - victim.memory_gb)
+                    if victim.gpu:
+                        sim_loc_gpu = max(0, sim_loc_gpu - 1)
+                    sim_loc_cnt += 1
+            elif (
+                blocker.target == ComputeTarget.LOCAL
+                and os_ok
+                and _colab_available(config)
+                and sim_col_cnt < config.colab_slots
+            ):
+                candidates = [
+                    r
+                    for r in local_running
+                    if r.id not in migrating_ids
+                    and r.mode == JobMode.JOB
+                    and r.target == ComputeTarget.AUTO
+                    and r.migratable
+                    and r.migration_count < 2
+                    and blocker.priority.rank >= r.priority.rank
+                    and _fits_local(
+                        blocker,
+                        sim_loc_mem + r.memory_gb,
+                        sim_loc_gpu + (1 if r.gpu else 0),
+                        max(0, sim_loc_cnt - 1),
+                        config,
+                    )
+                ]
+                if candidates:
+                    candidates.sort(key=lambda r: (r.priority.rank, _elapsed_minutes(r)))
+                    victim = candidates[0]
+                    plan.to_migrate.append(
+                        (
+                            victim,
+                            "colab",
+                            f"auto-moved to free local for {blocker.id} ({blocker.name})",
+                        )
+                    )
+                    migrating_ids.add(victim.id)
+                    sim_col_cnt += 1
+                    sim_loc_mem = max(0.0, sim_loc_mem + victim.memory_gb - blocker.memory_gb)
+                    if victim.gpu:
+                        sim_loc_gpu += 1
+                    if blocker.gpu:
+                        sim_loc_gpu = max(0, sim_loc_gpu - 1)
+
     # Record cut-in/backfill delay added to still-waiting jobs by this tick's dispatches
     if plan.to_start:
         full_dispatch_tl = running_timeline + [
@@ -683,7 +804,9 @@ def plan_schedule(
             d_status = _deadline_status(job, eta_finish)
             is_bf = job.id in backfilled_ids
             entry_reason = f"backfill · {reason}" if is_bf else reason
-            if job.target == ComputeTarget.AUTO and dev == "colab":
+            if job.id in yielded_tags:
+                entry_reason = f"{yielded_tags[job.id]} · {entry_reason}"
+            elif job.target == ComputeTarget.AUTO and dev == "colab":
                 entry_reason = f"auto→colab · {entry_reason}"
             plan.ordered_entries.append(
                 ScheduledEntry(

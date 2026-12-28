@@ -38,6 +38,10 @@ CREATE TABLE IF NOT EXISTS jobs (
     not_before TEXT,
     is_deferrable INTEGER NOT NULL DEFAULT 0,
     deferred_count INTEGER NOT NULL DEFAULT 0,
+    is_migratable INTEGER NOT NULL DEFAULT 0,
+    migration_count INTEGER NOT NULL DEFAULT 0,
+    relocate_requested_target TEXT,
+    relocate_reason TEXT NOT NULL DEFAULT '',
     bypassed_minutes REAL NOT NULL DEFAULT 0.0,
     status TEXT NOT NULL DEFAULT 'queued',
     command TEXT,
@@ -100,6 +104,14 @@ class ShedDB:
                 conn.execute("ALTER TABLE jobs ADD COLUMN assigned_target TEXT")
             if "colab_gpu" not in cols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN colab_gpu TEXT")
+            if "is_migratable" not in cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN is_migratable INTEGER NOT NULL DEFAULT 0")
+            if "migration_count" not in cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN migration_count INTEGER NOT NULL DEFAULT 0")
+            if "relocate_requested_target" not in cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN relocate_requested_target TEXT")
+            if "relocate_reason" not in cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN relocate_reason TEXT NOT NULL DEFAULT ''")
 
     @staticmethod
     def _row_to_job(row: sqlite3.Row) -> Job:
@@ -119,6 +131,10 @@ class ShedDB:
             not_before=iso_to_dt(row["not_before"]),
             deferrable=bool(row["is_deferrable"]),
             deferred_count=int(row["deferred_count"]),
+            migratable=bool(row["is_migratable"]) if "is_migratable" in row.keys() else False,
+            migration_count=int(row["migration_count"]) if "migration_count" in row.keys() else 0,
+            relocate_requested_target=row["relocate_requested_target"] if "relocate_requested_target" in row.keys() else None,
+            relocate_reason=(row["relocate_reason"] or "") if "relocate_reason" in row.keys() else "",
             bypassed_minutes=float(row["bypassed_minutes"]) if "bypassed_minutes" in row.keys() else 0.0,
             status=JobStatus(row["status"]),
             command=row["command"],
@@ -150,13 +166,17 @@ class ShedDB:
                 """
                 INSERT INTO jobs (
                     id, name, source, mode, priority, memory_gb, gpu, target, assigned_target, colab_gpu, est_minutes,
-                    deadline, not_before, is_deferrable, deferred_count, bypassed_minutes, status,
+                    deadline, not_before, is_deferrable, deferred_count,
+                    is_migratable, migration_count, relocate_requested_target, relocate_reason,
+                    bypassed_minutes, status,
                     command, cwd, notes, created_at, started_at, finished_at,
                     last_heartbeat, ttl_minutes, pid, actual_rss_gb, peak_rss_gb,
                     exit_code, log_path, status_reason
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?, ?, ?,
+                    ?, ?,
                     ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
                     ?, ?, ?
@@ -178,6 +198,10 @@ class ShedDB:
                     dt_to_iso(job.not_before),
                     int(job.deferrable),
                     job.deferred_count,
+                    int(job.migratable),
+                    job.migration_count,
+                    job.relocate_requested_target,
+                    job.relocate_reason,
                     job.bypassed_minutes,
                     str(job.status),
                     job.command,
@@ -220,7 +244,8 @@ class ShedDB:
                 UPDATE jobs SET
                     name = ?, source = ?, mode = ?, priority = ?, memory_gb = ?,
                     gpu = ?, target = ?, assigned_target = ?, colab_gpu = ?, est_minutes = ?, deadline = ?, not_before = ?,
-                    is_deferrable = ?, deferred_count = ?, bypassed_minutes = ?, status = ?, command = ?,
+                    is_deferrable = ?, deferred_count = ?, is_migratable = ?, migration_count = ?,
+                    relocate_requested_target = ?, relocate_reason = ?, bypassed_minutes = ?, status = ?, command = ?,
                     cwd = ?, notes = ?, started_at = ?, finished_at = ?,
                     last_heartbeat = ?, ttl_minutes = ?, pid = ?,
                     actual_rss_gb = ?, peak_rss_gb = ?, exit_code = ?,
@@ -242,6 +267,10 @@ class ShedDB:
                     dt_to_iso(job.not_before),
                     int(job.deferrable),
                     job.deferred_count,
+                    int(job.migratable),
+                    job.migration_count,
+                    job.relocate_requested_target,
+                    job.relocate_reason,
                     job.bypassed_minutes,
                     str(job.status),
                     job.command,

@@ -23,8 +23,15 @@ Workflow for heavy work in an active session:
 2. If Colab is down or unavailable, `shed` returns `ok=false`, `event='colab_error'`, and the exact
    `colab_error` message directly so you can report it or explicitly retry with `target='local'`.
 3. If status is `granted`, check `assigned_target` ('colab' or 'local') and proceed. Always call `shed_release_lease(job_id)` when finished!
-4. If status is `waiting`, call `shed_wait_lease(job_id)` until granted — your spot in line is preserved.
-5. For overnight / batch / Colab jobs, call `shed_submit_job` with a runnable command (`target='auto'` or `'colab'`).
+4. If status is `waiting`, check `movable_jobs` (if a flexible `auto` job is holding the T4 or Mac
+   you strictly need, call `shed_move_job(target='local'|'colab', job_id=...)` to move it or request
+   relocation), and call `shed_wait_lease(job_id)` until granted — your spot in line is preserved.
+5. While holding a flexible (`auto`) lease, check `shed_status` or `shed_heartbeat(job_id)` — if
+   `relocate_requested_target` is set, wrap up your current step and accept the move via
+   `shed_move_job(target=relocate_requested_target, job_id=your_id, force=True)` (or release).
+6. For overnight / batch / Colab jobs, call `shed_submit_job` with a runnable command (`target='auto'`
+   or `'colab'`, and `migratable=True` if checkpoint-safe so shed can automatically move it between
+   T4 and Mac when another session strictly needs that device).
 """
 
 
@@ -69,6 +76,10 @@ def create_mcp_server(home: Path | None = None, auto_start: bool = True) -> MCPS
                     "priority": j["priority"],
                     "memory_gb": j["memory_gb"],
                     "gpu": j["gpu"],
+                    "migratable": j.get("migratable", False),
+                    "migration_count": j.get("migration_count", 0),
+                    "relocate_requested_target": j.get("relocate_requested_target"),
+                    "relocate_reason": j.get("relocate_reason", ""),
                     "est_minutes": j["est_minutes"],
                     "deadline": j["deadline"],
                 }
@@ -190,10 +201,15 @@ def create_mcp_server(home: Path | None = None, auto_start: bool = True) -> MCPS
         colab_gpu: str | None = None,
         source: str = "agent",
         deferrable: bool | None = None,
+        migratable: bool = False,
         not_before: str | None = None,
         notes: str = "",
     ) -> str:
-        """Submit a daemon-managed job on local Mac or Google Colab (`target='local'|'colab'|'auto'`)."""
+        """Submit a daemon-managed job on local Mac or Google Colab (`target='local'|'colab'|'auto'`).
+
+        Set `migratable=True` for checkpoint-safe `target='auto'` scripts so shed can gracefully
+        stop-and-restart them on the opposite device if another job strictly needs the T4 or Mac.
+        """
         res = _client().submit(
             name=name,
             command=command,
@@ -208,9 +224,41 @@ def create_mcp_server(home: Path | None = None, auto_start: bool = True) -> MCPS
             deadline=deadline,
             not_before=not_before,
             deferrable=deferrable,
+            migratable=migratable,
             notes=notes,
         )
         return json.dumps(res, indent=2)
+
+    @server.tool()
+    def shed_move_job(
+        target: str,
+        job_id: str | None = None,
+        force: bool = False,
+        reason: str = "",
+    ) -> str:
+        """Move a flexible job/lease between 'local' (Mac) and 'colab' (T4).
+
+        Works in both directions (`target='local'` frees Colab; `target='colab'` frees Mac):
+        - If `job_id` is omitted, shed automatically picks the best flexible (`target='auto'`) job
+          currently occupying the opposite device.
+        - Queued jobs are retargeted immediately.
+        - Running `migratable=True` managed jobs (or any job with `force=True`) are gracefully
+          stopped (`SIGTERM`) and restarted on `target`.
+        - Running live leases receive a polite relocate request (or transfer immediately if the
+          owning session calls with `force=True`).
+        """
+        res = _client().move(
+            job_id,
+            target=target.lower(),
+            force=force,
+            reason=reason,
+        )
+        return json.dumps(res, indent=2)
+
+    @server.tool()
+    def shed_heartbeat(job_id: str) -> str:
+        """Renew a held lease's TTL and check whether another session requested relocation."""
+        return json.dumps(_client().heartbeat(job_id), indent=2)
 
     @server.tool()
     def shed_update_job(
@@ -218,10 +266,11 @@ def create_mcp_server(home: Path | None = None, auto_start: bool = True) -> MCPS
         priority: str | None = None,
         deadline: str | None = None,
         deferrable: bool | None = None,
+        migratable: bool | None = None,
         target: str | None = None,
         colab_gpu: str | None = None,
     ) -> str:
-        """Update priority, deadline, target ('local'/'colab'/'auto'), or colab_gpu of a queued job."""
+        """Update priority, deadline, target ('local'/'colab'/'auto'), migratable, or colab_gpu."""
         fields: dict[str, Any] = {}
         if priority is not None:
             fields["priority"] = priority
@@ -229,6 +278,8 @@ def create_mcp_server(home: Path | None = None, auto_start: bool = True) -> MCPS
             fields["deadline"] = deadline
         if deferrable is not None:
             fields["deferrable"] = deferrable
+        if migratable is not None:
+            fields["migratable"] = migratable
         if target is not None:
             fields["target"] = target.lower()
         if colab_gpu is not None:

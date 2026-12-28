@@ -43,8 +43,13 @@ Or call the MCP tool `shed_submit_job` (`target="local" | "colab" | "auto"`).
 
 ## Device Pools (`--target`)
 - **`colab`**: Google Colab cloud VM via `google-colab-cli` (`T4` 14.6 GB VRAM default when `--gpu`, or CPU when `--no-gpu`). Uses **0 local RAM / 0 local GPU** so it runs completely in parallel with Mac workloads.
-- **`auto`**: Portable Python/GPU jobs — **prioritizes Google Colab GPU first** when `--gpu` is set (spilling over to local Mac only when Colab is already busy with another job). If Colab is down, unauthenticated, or rejects the GPU, `shed` reports the exact `colab_error` directly back to the caller instead of hiding it.
+- **`auto`**: Portable Python/GPU jobs — **prioritizes Google Colab GPU first** when `--gpu` is set (spilling over to local Mac only when Colab is already busy with another job, and automatically yielding the T4 or Mac if a pinned job behind it strictly needs that device). If Colab is down, unauthenticated, or rejects the GPU, `shed` reports the exact `colab_error` directly back to the caller instead of hiding it.
 - **`local`** (default): Your local Mac (auto-detected schedulable RAM + `1` local GPU slot by default). Best for Mac-only builds, tests, MLX, Ollama, and quick local tasks.
+
+## Moving Jobs Between Colab T4 and Local Mac
+- **Queued jobs:** `shed` automatically matches flexible (`--target auto`) jobs onto whichever device is not strictly needed by a pinned (`colab` or `local`) job in the queue.
+- **Checkpoint-safe background jobs (`--migratable`):** Pass `--migratable` to `shed submit --target auto` (or `migratable=True` in `shed_submit_job`) so `shed` can gracefully stop (`SIGTERM`) and restart it on the opposite device whenever a pinned job needs the T4 or Mac.
+- **Session-to-session relocation:** Call `shed_move_job(target="local"|"colab", job_id=None)` (or `shed move [JOB_ID] <local|colab>`) to move a flexible job off the device you need. Running live leases receive a `relocate_requested_target` signal visible in `shed_status` / `shed_heartbeat` and can accept the transfer with `shed_move_job(..., force=True)`.
 
 ## Quick Reference for Estimating Resources (Example 24 GB Mac)
 - Light build / test suite: `-m 3 -e 10m` (`--no-gpu`)

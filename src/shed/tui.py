@@ -288,6 +288,7 @@ class ShedDashboard(App):
         Binding("a", "add_job", "Add"),
         Binding("u", "bump_up", "Prio ↑"),
         Binding("d", "bump_down", "Prio ↓"),
+        Binding("m", "move_selected", "Move Dev"),
         Binding("n", "toggle_defer", "Defer/Wake"),
         Binding("k", "cancel_selected", "Cancel/Rel"),
         Binding("p", "toggle_pause", "Pause/Resume"),
@@ -421,7 +422,13 @@ class ShedDashboard(App):
             src_txt, src_sty = SOURCE_SHORT.get(j["source"], (j["source"][:4].upper(), "white"))
             prio = j["priority"]
             dev = (j.get("assigned_target") or j.get("target") or "local").upper()
-            dev_cell = Text("COLAB", style="bold magenta") if dev == "COLAB" else Text("LOCAL", style="dim")
+            reloc_req = j.get("relocate_requested_target")
+            if reloc_req:
+                dev_cell = Text(f"{dev}→{reloc_req.upper()}?", style="bold yellow")
+            elif dev == "COLAB":
+                dev_cell = Text("COLAB", style="bold magenta")
+            else:
+                dev_cell = Text("LOCAL", style="dim")
             started = iso_to_dt(j.get("started_at"))
             elap_min = (now - started).total_seconds() / 60.0 if started else 0.0
             act_rss = j.get("actual_rss_gb", 0.0)
@@ -562,6 +569,26 @@ class ShedDashboard(App):
             f"Lowered priority for {jid}.",
         )
 
+    def action_move_selected(self) -> None:
+        jid, tbl = self._selected_job_id()
+        if not jid or tbl == "history":
+            self._set_notice("Select a running or queued item to move between local and colab.")
+            return
+        cur_dev = "local"
+        if tbl == "running":
+            job = next((j for j in self._last_data.get("running", []) if j["id"] == jid), None)
+            if job:
+                cur_dev = job.get("assigned_target") or job.get("target") or "local"
+        else:
+            entry = next((e for e in self._last_data.get("queue", []) if e["job"]["id"] == jid), None)
+            if entry:
+                cur_dev = entry.get("planned_target") or entry["job"].get("target") or "local"
+        dest = "local" if cur_dev == "colab" else "colab"
+        self._run_client_action(
+            lambda: self.client.move(jid, target=dest, reason="moved from dashboard"),
+            f"Requested move for {jid} → {dest}.",
+        )
+
     def action_toggle_defer(self) -> None:
         jid, tbl = self._selected_job_id()
         if not jid or tbl != "queue":
@@ -619,6 +646,7 @@ class ShedDashboard(App):
                 f"Device:      target={j.get('target', 'local')}   assigned={j.get('assigned_target') or '-'}   colab_gpu={j.get('colab_gpu') or '-'}",
                 f"Priority:    {j['priority']}   Memory: {j['memory_gb']} GB   GPU: {j['gpu']}",
                 f"Est Time:    {format_duration_short(j['est_minutes'])}   Deferrable: {j['deferrable']} (deferred {j['deferred_count']}x)",
+                f"Migratable:  {j.get('migratable', False)} (migrations {j.get('migration_count', 0)}x)   Relocate Req: {j.get('relocate_requested_target') or '-'} {j.get('relocate_reason') or ''}".rstrip(),
                 f"Deadline:    {j.get('deadline') or '-'}",
                 f"Not Before:  {j.get('not_before') or '-'}",
                 f"Command:     {j.get('command') or '(interactive lease)'}",

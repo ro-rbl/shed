@@ -102,9 +102,11 @@ def _print_status(data: dict) -> None:
             gpu_label = j.get("colab_gpu") or (cfg.get("colab_default_gpu", "T4") if dev == "COLAB" else "GPU")
             gpu_tag = f" · [bold yellow]{gpu_label}[/]" if j["gpu"] else ""
             dev_tag = f" · [bold magenta]{dev}[/]" if dev == "COLAB" else ""
+            reloc_req = j.get("relocate_requested_target")
+            reloc_tag = f" · [bold yellow]MOVE→{reloc_req.upper()}[/]" if reloc_req else ""
             dl = format_clock(iso_to_dt(j.get("deadline")), now)
             console.print(
-                f"  [bold]{j['id']}[/]  {j['name']}  [{p_sty}]{prio.upper()}[/]{dev_tag}{gpu_tag}"
+                f"  [bold]{j['id']}[/]  {j['name']}  [{p_sty}]{prio.upper()}[/]{dev_tag}{gpu_tag}{reloc_tag}"
             )
             console.print(
                 f"    [dim]{j['mode']} · {_short_src(j['source'])} · {ram} RAM · "
@@ -159,10 +161,17 @@ def _print_status(data: dict) -> None:
             ram = "[dim]cloud[/]" if dev == "COLAB" else (f"{rss:.1f}/{j['memory_gb']:g}G" if rss > 0 else f"-/{j['memory_gb']:g}G")
             prio = j["priority"]
             gpu_label = j.get("colab_gpu") or (cfg.get("colab_default_gpu", "T4") if dev == "COLAB" else "GPU")
+            reloc_req = j.get("relocate_requested_target")
+            if reloc_req:
+                dev_str = f"[bold yellow]{dev}→{reloc_req.upper()}?[/]"
+            elif dev == "COLAB":
+                dev_str = "[bold magenta]COLAB[/]"
+            else:
+                dev_str = "[dim]LOCAL[/]"
             rt.add_row(
                 j["id"],
                 j["name"],
-                "[bold magenta]COLAB[/]" if dev == "COLAB" else "[dim]LOCAL[/]",
+                dev_str,
                 _short_src(j["source"]),
                 j["mode"],
                 f"[{_PRIO_COLOR.get(prio, 'white')}]{prio.upper()}[/]",
@@ -437,6 +446,7 @@ def run(
 @click.option("--colab-gpu", type=click.Choice(["T4", "L4", "G4", "A100", "H100"], case_sensitive=False), default=None, help="Colab GPU tier (default T4 when --gpu)")
 @click.option("--source", "-s", default="cli", show_default=True)
 @click.option("--deferrable/--no-deferrable", default=None, help="Defaults to true for low priority")
+@click.option("--migratable/--no-migratable", default=False, show_default=True, help="Allow safe stop-and-restart relocation between local and Colab (checkpoint-safe scripts)")
 @click.option("--cwd", default=None, help="Working directory (defaults to current dir)")
 @click.option("--notes", default="")
 @click.option("--json", "as_json", is_flag=True)
@@ -453,6 +463,7 @@ def submit(
     colab_gpu: str | None,
     source: str,
     deferrable: bool | None,
+    migratable: bool,
     cwd: str | None,
     notes: str,
     as_json: bool,
@@ -477,6 +488,7 @@ def submit(
         deadline=deadline,
         not_before=not_before,
         deferrable=deferrable,
+        migratable=migratable,
         notes=notes,
     )
     if as_json:
@@ -529,6 +541,55 @@ def set_deadline(job_id: str, spec: str) -> None:
         sys.exit(1)
     j = res["job"]
     click.echo(f"Updated {j['id']} deadline → {j.get('deadline') or 'none'}")
+
+
+@main.command()
+@click.argument("target_or_job_id")
+@click.argument("maybe_target", required=False)
+@click.option("--force", is_flag=True, help="Force stop-and-restart of non-migratable job or reassign detached lease")
+@click.option("--reason", default="", help="Reason for moving (shown to owning session)")
+@click.option("--json", "as_json", is_flag=True)
+def move(
+    target_or_job_id: str,
+    maybe_target: str | None,
+    force: bool,
+    reason: str,
+    as_json: bool,
+) -> None:
+    """Move a job/lease between local Mac and Google Colab.
+
+    Examples:
+      shed move sh-abc123 local          # move specific job off Colab to Mac
+      shed move sh-abc123 colab --force  # move specific job to Colab
+      shed move local                    # auto-pick a flexible job on Colab and move it to Mac
+      shed move colab                    # auto-pick a flexible job on Mac and move it to Colab
+    """
+    if maybe_target is None:
+        if target_or_job_id.lower() not in {"local", "colab"}:
+            click.echo(
+                "Usage: shed move [JOB_ID] <local|colab> (e.g. `shed move local` or `shed move sh-abc123 local`)",
+                err=True,
+            )
+            sys.exit(2)
+        job_id = None
+        target = target_or_job_id.lower()
+    else:
+        job_id = target_or_job_id
+        target = maybe_target.lower()
+        if target not in {"local", "colab"}:
+            click.echo("Target must be 'local' or 'colab'.", err=True)
+            sys.exit(2)
+
+    res = _client().move(job_id, target=target, force=force, reason=reason)
+    if as_json:
+        click.echo(json.dumps(res, indent=2))
+        if not res.get("ok"):
+            sys.exit(1)
+        return
+    if not res.get("ok"):
+        click.echo(f"error: {res.get('error')}", err=True)
+        sys.exit(1)
+    click.echo(res.get("message") or f"Moved {res['job']['id']} → {target}.")
 
 
 @main.command()

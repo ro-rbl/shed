@@ -97,6 +97,8 @@ class ShedDaemon:
         self._job_tasks: dict[str, asyncio.Task] = {}
         # job_ids currently bound to a live hold_socket client
         self._socket_held: set[str] = set()
+        # job_ids currently undergoing live device relocation (prevents race with runner exit)
+        self._relocating: set[str] = set()
         self._last_plan: SchedulePlan = SchedulePlan()
 
     async def start(self) -> None:
@@ -206,13 +208,17 @@ class ShedDaemon:
         try:
             while not self._stop_event.is_set() and is_pid_alive(pid):
                 await asyncio.sleep(1.5)
-            if self._stop_event.is_set():
+            if self._stop_event.is_set() or job_id in self._relocating:
                 return
             async with self._lock:
+                if job_id in self._relocating:
+                    return
                 cur = self.db.get_job(job_id)
                 if cur and cur.status == JobStatus.RUNNING:
                     cur.finished_at = now_local()
                     cur.status = JobStatus.COMPLETED
+                    cur.relocate_requested_target = None
+                    cur.relocate_reason = ""
                     cur.status_reason = "completed (adopted across daemon restart)"
                     self.db.update_job(cur)
                     if self.config.notify_on_complete:
@@ -220,9 +226,11 @@ class ShedDaemon:
         except asyncio.CancelledError:
             raise
         finally:
-            self._job_tasks.pop(job_id, None)
-            self._notify_waiters(job_id)
-            await self._schedule_tick()
+            if self._job_tasks.get(job_id) is asyncio.current_task():
+                self._job_tasks.pop(job_id, None)
+            if job_id not in self._relocating:
+                self._notify_waiters(job_id)
+                await self._schedule_tick()
 
     def _is_lease_expired(self, job: Job, now: datetime) -> bool:
         if job.id in self._socket_held:
@@ -349,6 +357,13 @@ class ShedDaemon:
                         wjob.bypassed_minutes = round(wjob.bypassed_minutes + delta_min, 2)
                         self.db.update_job(wjob)
 
+            # 3c. Trigger safe automatic migrations for blocked pinned jobs
+            migrations_to_run: list[tuple[str, str, str]] = []
+            for mjob, dest_dev, mreason in plan.to_migrate:
+                if mjob.id not in self._relocating:
+                    self._relocating.add(mjob.id)
+                    migrations_to_run.append((mjob.id, dest_dev, mreason))
+
             # Recompute clean post-dispatch plan for status queries
             running_after = self.db.list_jobs(statuses={JobStatus.RUNNING})
             waiting_after = self.db.list_jobs(statuses={JobStatus.QUEUED, JobStatus.DEFERRED})
@@ -360,7 +375,117 @@ class ShedDaemon:
                 system_free_pct=snap.memory_free_pct,
                 paused=paused,
             )
-            return self._last_plan
+            result_plan = self._last_plan
+
+        for m_id, m_dest, m_reason in migrations_to_run:
+            asyncio.create_task(self._auto_migrate_job(m_id, m_dest, m_reason))
+
+        return result_plan
+
+    async def _auto_migrate_job(self, job_id: str, dest: str, reason: str) -> None:
+        """Background wrapper for automatic scheduler-triggered migrations."""
+        try:
+            if dest == "colab":
+                ok, _err = await async_check_colab_health(self.config)
+                if not ok:
+                    return
+            await self._execute_managed_job_relocation(job_id, dest, reason, already_marked=True)
+        except Exception:
+            pass
+        finally:
+            self._relocating.discard(job_id)
+
+    async def _execute_managed_job_relocation(
+        self,
+        job_id: str,
+        dest: str,
+        reason: str,
+        *,
+        already_marked: bool = False,
+    ) -> Job | None:
+        """Gracefully stop a running managed JOB, pin it to `dest`, and re-queue it."""
+        if not already_marked:
+            self._relocating.add(job_id)
+        try:
+            job = self.db.get_job(job_id)
+            if not job or job.status != JobStatus.RUNNING or job.mode != JobMode.JOB:
+                return job
+
+            old_dev = job.assigned_target or "local"
+            proc = self._procs.get(job_id)
+            old_task = self._job_tasks.get(job_id)
+
+            # Gracefully SIGTERM process group so checkpoint-aware scripts can flush state
+            pid_to_signal: int | None = None
+            if proc and proc.returncode is None:
+                pid_to_signal = proc.pid
+            elif job.pid and is_pid_alive(job.pid):
+                pid_to_signal = job.pid
+
+            if pid_to_signal is not None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(os.getpgid(pid_to_signal), signal.SIGTERM)
+
+            if proc and proc.returncode is None:
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=3.0)
+                except asyncio.TimeoutError:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+            elif pid_to_signal is not None:
+                for _ in range(15):
+                    if not is_pid_alive(pid_to_signal):
+                        break
+                    await asyncio.sleep(0.2)
+
+            if old_task is not None and not old_task.done():
+                old_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await old_task
+
+            self._procs.pop(job_id, None)
+            self._job_tasks.pop(job_id, None)
+
+            # Append relocation handoff marker to log file
+            if job.log_path:
+                log_path = Path(job.log_path)
+                with contextlib.suppress(OSError):
+                    log_path.parent.mkdir(parents=True, exist_ok=True)
+                    with log_path.open("ab") as lf:
+                        marker = (
+                            f"\n{'=' * 60}\n"
+                            f"[shed] relocated {job.id} from {old_dev.upper()} -> {dest.upper()}: {reason}\n"
+                            f"[shed] re-queued at {now_local().isoformat()}\n"
+                            f"{'=' * 60}\n"
+                        ).encode()
+                        lf.write(marker)
+
+            async with self._lock:
+                cur = self.db.get_job(job_id)
+                if not cur:
+                    return None
+                cur.target = ComputeTarget(dest)
+                cur.assigned_target = None
+                cur.status = JobStatus.QUEUED
+                cur.started_at = None
+                cur.finished_at = None
+                cur.pid = None
+                cur.exit_code = None
+                cur.relocate_requested_target = None
+                cur.relocate_reason = ""
+                cur.migration_count += 1
+                cur.status_reason = f"relocated {old_dev}→{dest}" + (f" ({reason})" if reason else "")
+                self.db.update_job(cur)
+        finally:
+            if not already_marked:
+                self._relocating.discard(job_id)
+
+        self._relocating.discard(job_id)
+        await self._schedule_tick()
+        self._notify_waiters(job_id)
+        return self.db.get_job(job_id)
 
     async def _run_managed_job(self, job_id: str) -> None:
         """Launch and supervise a daemon-owned JOB (local or Google Colab)."""
@@ -373,6 +498,7 @@ class ShedDaemon:
         cwd = job.cwd if (job.cwd and Path(job.cwd).exists()) else str(Path.home())
         assigned = job.assigned_target or "local"
         temp_wrapper: Path | None = None
+        proc: asyncio.subprocess.Process | None = None
 
         try:
             colab_argv: list[str] | None = None
@@ -420,9 +546,14 @@ class ShedDaemon:
                         self.db.update_job(cur)
 
                 rc = await proc.wait()
+                if job_id in self._relocating:
+                    return
                 footer = f"\n{'-' * 60}\n[shed] exited with code {rc} at {now_local().isoformat()}\n".encode()
                 lf.write(footer)
                 lf.flush()
+
+            if job_id in self._relocating:
+                return
 
             colab_err: str | None = None
             if rc != 0 and assigned == "colab":
@@ -431,11 +562,15 @@ class ShedDaemon:
                     colab_err = extract_colab_error(tail_text)
 
             async with self._lock:
+                if job_id in self._relocating:
+                    return
                 cur = self.db.get_job(job_id)
                 if cur and cur.status == JobStatus.RUNNING:
                     cur.exit_code = rc
                     cur.finished_at = now_local()
                     cur.status = JobStatus.COMPLETED if rc == 0 else JobStatus.FAILED
+                    cur.relocate_requested_target = None
+                    cur.relocate_reason = ""
                     if colab_err:
                         cur.status_reason = f"colab error: {colab_err}"
                     else:
@@ -448,17 +583,22 @@ class ShedDaemon:
                             state = "finished" if rc == 0 else f"failed (exit {rc})"
                             _send_macos_notification("shed", f"{cur.name} {state}")
         except asyncio.CancelledError:
-            proc = self._procs.get(job_id)
             if proc and proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
             raise
         except Exception as exc:
+            if job_id in self._relocating:
+                return
             async with self._lock:
+                if job_id in self._relocating:
+                    return
                 cur = self.db.get_job(job_id)
                 if cur and cur.status == JobStatus.RUNNING:
                     cur.finished_at = now_local()
                     cur.status = JobStatus.FAILED
+                    cur.relocate_requested_target = None
+                    cur.relocate_reason = ""
                     if assigned == "colab":
                         cur.status_reason = f"colab error: {exc}"
                         if self.config.notify_on_complete:
@@ -470,10 +610,13 @@ class ShedDaemon:
             if temp_wrapper is not None:
                 with contextlib.suppress(OSError):
                     temp_wrapper.unlink()
-            self._procs.pop(job_id, None)
-            self._job_tasks.pop(job_id, None)
-            self._notify_waiters(job_id)
-            await self._schedule_tick()
+            if proc is not None and self._procs.get(job_id) is proc:
+                self._procs.pop(job_id, None)
+            if self._job_tasks.get(job_id) is asyncio.current_task():
+                self._job_tasks.pop(job_id, None)
+            if job_id not in self._relocating:
+                self._notify_waiters(job_id)
+                await self._schedule_tick()
 
     # ------------------------------------------------------------------
     # Client RPC handling
@@ -520,6 +663,9 @@ class ShedDaemon:
                 await self._send_json(writer, resp)
             elif op == "update":
                 resp = await self._op_update(req)
+                await self._send_json(writer, resp)
+            elif op == "move":
+                resp = await self._op_move(req)
                 await self._send_json(writer, resp)
             elif op == "defer":
                 resp = await self._op_defer(req)
@@ -648,6 +794,7 @@ class ShedDaemon:
             deadline=deadline,
             not_before=not_before,
             deferrable=bool(deferrable),
+            migratable=bool(req.get("migratable", False)),
             status=status,
             command=req.get("command"),
             cwd=req.get("cwd"),
@@ -752,16 +899,17 @@ class ShedDaemon:
             # If not yet granted, inform client of initial queue position
             if job.status in {JobStatus.QUEUED, JobStatus.DEFERRED}:
                 entry = self._entry_for_job(job.id)
-                await self._send_json(
-                    writer,
-                    {
-                        "ok": True,
-                        "event": "queued",
-                        "job": job.to_dict(),
-                        "entry": entry,
-                        "message": self._queued_message(job, entry),
-                    },
-                )
+                movable = self._find_movable_for_job(job)
+                payload: dict[str, Any] = {
+                    "ok": True,
+                    "event": "queued",
+                    "job": job.to_dict(),
+                    "entry": entry,
+                    "message": self._queued_message(job, entry, movable),
+                }
+                if movable:
+                    payload["movable_jobs"] = movable
+                await self._send_json(writer, payload)
 
                 if wait_seconds is not None and float(wait_seconds) <= 0:
                     return job.id if hold_socket else None
@@ -877,16 +1025,17 @@ class ShedDaemon:
 
             if job.status in {JobStatus.QUEUED, JobStatus.DEFERRED}:
                 entry = self._entry_for_job(job.id)
-                await self._send_json(
-                    writer,
-                    {
-                        "ok": True,
-                        "event": "waiting",
-                        "job": job.to_dict(),
-                        "entry": entry,
-                        "message": self._queued_message(job, entry),
-                    },
-                )
+                movable = self._find_movable_for_job(job)
+                payload = {
+                    "ok": True,
+                    "event": "waiting",
+                    "job": job.to_dict(),
+                    "entry": entry,
+                    "message": self._queued_message(job, entry, movable),
+                }
+                if movable:
+                    payload["movable_jobs"] = movable
+                await self._send_json(writer, payload)
                 return None
 
             # Cancelled / failed / expired while waiting
@@ -907,18 +1056,57 @@ class ShedDaemon:
                 if not lst:
                     self._waiters.pop(job_id, None)
 
+    def _find_movable_for_job(self, waiting_job: Job) -> list[dict[str, Any]]:
+        """List running `target=auto` jobs currently occupying the device `waiting_job` needs."""
+        if waiting_job.target == ComputeTarget.COLAB:
+            wanted_dev, alt_dev = "colab", "local"
+        elif waiting_job.target == ComputeTarget.LOCAL:
+            wanted_dev, alt_dev = "local", "colab"
+        else:
+            return []
+
+        movable: list[dict[str, Any]] = []
+        for r in self.db.list_jobs(statuses={JobStatus.RUNNING}):
+            if r.id == waiting_job.id:
+                continue
+            r_dev = r.assigned_target or ("colab" if r.target == ComputeTarget.COLAB else "local")
+            if r_dev == wanted_dev and r.target == ComputeTarget.AUTO:
+                movable.append(
+                    {
+                        "id": r.id,
+                        "name": r.name,
+                        "mode": str(r.mode),
+                        "assigned_target": r_dev,
+                        "suggested_target": alt_dev,
+                        "migratable": r.migratable,
+                        "priority": str(r.priority),
+                    }
+                )
+        return movable
+
     @staticmethod
-    def _queued_message(job: Job, entry: dict | None) -> str:
+    def _queued_message(
+        job: Job,
+        entry: dict | None,
+        movable: list[dict[str, Any]] | None = None,
+    ) -> str:
         if not entry:
-            return f"Queued ({job.id}). Waiting for resources."
-        rank = entry.get("rank", "?")
-        reason = entry.get("score_reason", "")
-        eta = entry.get("eta_start") or "soon"
-        if isinstance(eta, str) and "T" in eta:
-            eta = eta.split("T", 1)[1][:5]
-        msg = f"Queued ({job.id}) at #{rank} · ETA start {eta} · {reason}"
-        if entry.get("should_defer"):
-            msg += " · Tonight is full for low-priority work (consider `shed submit --deferrable` for tomorrow night)"
+            msg = f"Queued ({job.id}). Waiting for resources."
+        else:
+            rank = entry.get("rank", "?")
+            reason = entry.get("score_reason", "")
+            eta = entry.get("eta_start") or "soon"
+            if isinstance(eta, str) and "T" in eta:
+                eta = eta.split("T", 1)[1][:5]
+            msg = f"Queued ({job.id}) at #{rank} · ETA start {eta} · {reason}"
+            if entry.get("should_defer"):
+                msg += " · Tonight is full for low-priority work (consider `shed submit --deferrable` for tomorrow night)"
+        if movable:
+            first = movable[0]
+            msg += (
+                f" · Flexible job {first['id']} ({first['name']}) is on {first['assigned_target']} "
+                f"(can move via `shed move {first['id']} {first['suggested_target']}`)"
+            )
         return msg
 
     async def _finish_lease(
@@ -934,6 +1122,8 @@ class ShedDaemon:
                 return None
             job.status = status
             job.finished_at = now_local()
+            job.relocate_requested_target = None
+            job.relocate_reason = ""
             if exit_code is not None:
                 job.exit_code = exit_code
             job.status_reason = reason
@@ -980,11 +1170,16 @@ class ShedDaemon:
         await self._schedule_tick()
         fresh = self.db.get_job(job.id) or job
         entry = self._entry_for_job(fresh.id)
-        return {
+        resp: dict[str, Any] = {
             "ok": True,
             "job": fresh.to_dict(),
             "entry": entry,
         }
+        if fresh.status in {JobStatus.QUEUED, JobStatus.DEFERRED}:
+            movable = self._find_movable_for_job(fresh)
+            if movable:
+                resp["movable_jobs"] = movable
+        return resp
 
     async def _op_cancel(self, req: dict) -> dict:
         job_id = str(req.get("job_id") or "")
@@ -1006,6 +1201,8 @@ class ShedDaemon:
             if cur:
                 cur.status = JobStatus.CANCELLED
                 cur.finished_at = now_local()
+                cur.relocate_requested_target = None
+                cur.relocate_reason = ""
                 cur.status_reason = str(req.get("reason") or "cancelled by user")
                 self.db.update_job(cur)
                 job = cur
@@ -1050,12 +1247,222 @@ class ShedDaemon:
             job.colab_gpu = validate_colab_gpu(req["colab_gpu"])
         if "deferrable" in req and req["deferrable"] is not None:
             job.deferrable = bool(req["deferrable"])
+        if "migratable" in req and req["migratable"] is not None:
+            job.migratable = bool(req["migratable"])
         if "notes" in req and req["notes"] is not None:
             job.notes = str(req["notes"])
 
         self.db.update_job(job)
         await self._schedule_tick()
         return {"ok": True, "job": job.to_dict(), "entry": self._entry_for_job(job.id)}
+
+    def _pick_auto_move_candidate(self, dest: str) -> Job | None:
+        """Pick the best flexible (`target=auto`) job currently occupying the opposite device."""
+        from_dev = "colab" if dest == "local" else "local"
+        now = now_local()
+
+        def _elapsed(j: Job) -> float:
+            if j.started_at is None:
+                return 0.0
+            return max(0.0, (now - j.started_at).total_seconds() / 60.0)
+
+        running_on_src = [
+            j
+            for j in self.db.list_jobs(statuses={JobStatus.RUNNING})
+            if (j.assigned_target or "local") == from_dev
+            and j.target == ComputeTarget.AUTO
+        ]
+        if running_on_src:
+            def _rank_key(j: Job) -> tuple[int, int, float]:
+                if j.mode == JobMode.JOB and j.migratable:
+                    grp = 0
+                elif j.mode == JobMode.LEASE and j.id not in self._socket_held:
+                    grp = 1
+                elif j.mode == JobMode.LEASE:
+                    grp = 2
+                else:
+                    grp = 3
+                return (grp, j.priority.rank, _elapsed(j))
+
+            running_on_src.sort(key=_rank_key)
+            return running_on_src[0]
+
+        # Otherwise check queued `target=auto` jobs currently planned for `from_dev`
+        for entry in self._last_plan.ordered_entries:
+            if entry.planned_target == from_dev and entry.job.target == ComputeTarget.AUTO:
+                fresh = self.db.get_job(entry.job.id)
+                if fresh and fresh.status in {JobStatus.QUEUED, JobStatus.DEFERRED}:
+                    return fresh
+        return None
+
+    async def _op_move(self, req: dict) -> dict[str, Any]:
+        """Move a job/lease between `local` and `colab` (queued, migratable, or yield request)."""
+        dest = str(req.get("target") or "").strip().lower()
+        if dest not in {"local", "colab"}:
+            return {"ok": False, "error": "target must be 'local' or 'colab'"}
+
+        force = bool(req.get("force", False))
+        reason = str(req.get("reason") or "").strip()
+        job_id = str(req.get("job_id") or "").strip()
+
+        if job_id:
+            job = self.db.get_job(job_id)
+            if not job:
+                return {"ok": False, "error": f"job not found: {job_id}"}
+        else:
+            job = self._pick_auto_move_candidate(dest)
+            if not job:
+                from_dev = "colab" if dest == "local" else "local"
+                return {
+                    "ok": False,
+                    "error": f"no movable (target='auto') job found on {from_dev}",
+                }
+
+        if job.status not in {JobStatus.QUEUED, JobStatus.DEFERRED, JobStatus.RUNNING}:
+            return {
+                "ok": False,
+                "error": f"cannot move job {job.id} in terminal status '{job.status}'",
+            }
+
+        # Portability guard: do not move a device-pinned job unless forced
+        if job.target != ComputeTarget.AUTO and str(job.target) != dest and not force:
+            return {
+                "ok": False,
+                "error": (
+                    f"job {job.id} ({job.name}) has target='{job.target}' (not 'auto'). "
+                    f"Pass force=True / --force to override."
+                ),
+            }
+
+        # Already running on the requested destination
+        if job.status == JobStatus.RUNNING and (job.assigned_target or "local") == dest:
+            if job.relocate_requested_target == dest:
+                job.relocate_requested_target = None
+                job.relocate_reason = ""
+                self.db.update_job(job)
+            return {
+                "ok": True,
+                "action": "already_on_target",
+                "job": job.to_dict(),
+                "message": f"{job.id} ({job.name}) is already running on {dest}.",
+            }
+
+        # Validate destination feasibility before touching the job
+        if dest == "colab":
+            ok, colab_err = await async_check_colab_health(self.config)
+            if not ok:
+                return {
+                    "ok": False,
+                    "event": "colab_error",
+                    "colab_error": colab_err,
+                    "error": f"Cannot move {job.id} to colab: {colab_err}",
+                }
+        else:
+            if job.memory_gb > self.config.total_memory_gb + 1e-6:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Cannot move {job.id} to local: requires {job.memory_gb:g} GB RAM, "
+                        f"exceeding local total ({self.config.total_memory_gb:g} GB)."
+                    ),
+                }
+
+        # Case 1: Queued or deferred — instant retarget
+        if job.status in {JobStatus.QUEUED, JobStatus.DEFERRED}:
+            job.target = ComputeTarget(dest)
+            job.relocate_requested_target = None
+            job.relocate_reason = ""
+            job.status_reason = f"target moved → {dest}" + (f" ({reason})" if reason else "")
+            self.db.update_job(job)
+            await self._schedule_tick()
+            fresh = self.db.get_job(job.id) or job
+            return {
+                "ok": True,
+                "action": "retargeted",
+                "job": fresh.to_dict(),
+                "entry": self._entry_for_job(fresh.id),
+                "message": f"Moved queued job {fresh.id} ({fresh.name}) → {dest} (now {fresh.status}).",
+            }
+
+        old_dev = job.assigned_target or "local"
+
+        # Case 2: Running daemon-managed JOB
+        if job.mode == JobMode.JOB:
+            if job.migratable or force:
+                fresh = await self._execute_managed_job_relocation(
+                    job.id,
+                    dest,
+                    reason or f"moved from {old_dev} to {dest}",
+                )
+                fresh = fresh or job
+                return {
+                    "ok": True,
+                    "action": "migrated",
+                    "job": fresh.to_dict(),
+                    "entry": self._entry_for_job(fresh.id),
+                    "message": (
+                        f"Migrated running job {fresh.id} ({fresh.name}) from {old_dev} → {dest} "
+                        f"(now {fresh.status} on {fresh.assigned_target or 'queue'})."
+                    ),
+                }
+
+            job.relocate_requested_target = dest
+            job.relocate_reason = reason or f"requested move {old_dev} → {dest}"
+            self.db.update_job(job)
+            return {
+                "ok": True,
+                "action": "relocate_requested",
+                "job": job.to_dict(),
+                "message": (
+                    f"Recorded relocate request for running job {job.id} ({job.name}) → {dest}. "
+                    f"Job is not marked --migratable; pass --force to gracefully stop and restart it on {dest}."
+                ),
+            }
+
+        # Case 3: Running active session LEASE
+        if force and job.id not in self._socket_held:
+            async with self._lock:
+                cur = self.db.get_job(job.id)
+                if cur and cur.status == JobStatus.RUNNING:
+                    cur.target = ComputeTarget(dest)
+                    cur.assigned_target = None
+                    cur.status = JobStatus.QUEUED
+                    cur.started_at = None
+                    cur.relocate_requested_target = None
+                    cur.relocate_reason = ""
+                    cur.migration_count += 1
+                    cur.status_reason = (
+                        f"relocated {old_dev}→{dest}" + (f" ({reason})" if reason else "")
+                    )
+                    self.db.update_job(cur)
+            await self._schedule_tick()
+            self._notify_waiters(job.id)
+            fresh = self.db.get_job(job.id) or job
+            return {
+                "ok": True,
+                "action": "relocated_lease",
+                "job": fresh.to_dict(),
+                "entry": self._entry_for_job(fresh.id),
+                "message": (
+                    f"Relocated lease {fresh.id} ({fresh.name}) from {old_dev} → {dest} "
+                    f"(now {fresh.status} on {fresh.assigned_target or 'queue'})."
+                ),
+            }
+
+        job.relocate_requested_target = dest
+        job.relocate_reason = reason or f"another session requested {old_dev}"
+        self.db.update_job(job)
+        extra = (
+            " (cannot force-move an active foreground `shed run` command mid-process)"
+            if force and job.id in self._socket_held
+            else f" (owning session can accept with `shed move {job.id} {dest} --force` or release its lease)"
+        )
+        return {
+            "ok": True,
+            "action": "relocate_requested",
+            "job": job.to_dict(),
+            "message": f"Requested lease {job.id} ({job.name}) to relocate from {old_dev} → {dest}{extra}.",
+        }
 
     async def _op_defer(self, req: dict) -> dict:
         job_id = str(req.get("job_id") or "")
@@ -1100,7 +1507,13 @@ class ShedDaemon:
         if req.get("pid") is not None:
             job.pid = int(req["pid"])
         self.db.update_job(job)
-        return {"ok": True, "job": job.to_dict()}
+        return {
+            "ok": True,
+            "job": job.to_dict(),
+            "relocate_requested": bool(job.relocate_requested_target),
+            "relocate_requested_target": job.relocate_requested_target,
+            "relocate_reason": job.relocate_reason,
+        }
 
     def _op_logs(self, req: dict) -> dict:
         job_id = str(req.get("job_id") or "")
